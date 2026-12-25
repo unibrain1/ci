@@ -1,0 +1,152 @@
+# Reusable CI for the Node static sites on Cloudflare Pages or another host.
+# It builds, lints, and runs the unit tests. It does not deploy. Cloudflare
+# Pages deploys main through its Git integration. Another host deploys through
+# a GitHub webhook.
+#
+# Keep the job ids stable. A caller's check shows as <caller job> / <job>,
+# and a rename breaks any required check that names it.
+name: node-site
+
+on:
+  workflow_call:
+    inputs:
+      node_version_file:
+        description: "File that holds the Node version, for actions/setup-node."
+        type: string
+        required: false
+        default: ".nvmrc"
+      build_script:
+        description: "npm script that builds the site. The job runs `npm run <build_script>`."
+        type: string
+        required: false
+        default: "build"
+      lint_script:
+        description: "npm script that lints the site. The job runs `npm run <lint_script>`. Empty skips the step."
+        type: string
+        required: false
+        default: ""
+      markdown_globs:
+        description: "markdownlint-cli2 globs, one on each line. A line that starts with # excludes a path."
+        type: string
+        required: false
+        default: |
+          **/*.md
+          #node_modules
+          #_site
+      pages_functions:
+        description: "Also compile the Cloudflare Pages Functions. Needs no Cloudflare token."
+        type: boolean
+        required: false
+        default: false
+      functions_directories:
+        description: "Folders that each hold a functions/ folder, one on each line, from the repo root. Used only with pages_functions."
+        type: string
+        required: false
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.node_version_file }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build site
+        env:
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+        run: npm run "$BUILD_SCRIPT"
+
+      # The name reaches the shell only through env. The check stops a value
+      # that is not a plain npm script name. A value that starts with - is an
+      # npm option, and npm then runs no script. The error does not print the
+      # value, because a newline in it can start a workflow command.
+      - name: Lint site
+        if: inputs.lint_script != ''
+        env:
+          LINT_SCRIPT: ${{ inputs.lint_script }}
+        run: |
+          if ! [[ "$LINT_SCRIPT" =~ ^[A-Za-z0-9_][A-Za-z0-9:_.-]*$ ]]; then
+            echo "::error::lint_script is not a valid npm script name. Use letters, digits, and : _ . - only. Do not start with : . or -."
+            exit 1
+          fi
+          npm run "$LINT_SCRIPT"
+
+      # A caller that sets lint_script to test already ran the tests above, so
+      # the if: stops a second run. --if-present passes a site that has no
+      # test script.
+      - name: Run unit tests
+        if: inputs.lint_script != 'test'
+        run: npm run --if-present test
+
+  lint:
+    name: Lint (Markdown)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint Markdown files
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: ${{ inputs.markdown_globs }}
+
+  functions:
+    name: Build (Pages Functions)
+    if: inputs.pages_functions
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.node_version_file }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # npm ci runs at the repo root. Wrangler finds functions/ from the
+      # folder it runs in, so each site compiles in its own folder. The names
+      # reach the shell only through env, and the error does not print them.
+      # wrangler reads /dev/null so that it cannot take the rest of the list.
+      # The exact Wrangler version stops an unchecked release from running
+      # here. Dependabot does not update a version in run: text, so update
+      # it by hand.
+      - name: Compile Pages Functions
+        env:
+          FUNCTIONS_DIRECTORIES: ${{ inputs.functions_directories }}
+        run: |
+          count=0
+          while IFS= read -r dir; do
+            [ -n "$dir" ] || continue
+            if ! [[ "$dir" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] || [[ "/$dir/" == */../* ]]; then
+              echo "::error::functions_directories has a bad folder name. Use a path from the repo root with letters, digits, and _ . / - only, and no .. part."
+              exit 1
+            fi
+            count=$((count + 1))
+            (cd "$dir" && npx --yes wrangler@4.173.1 pages functions build --outdir "$RUNNER_TEMP/functions/$count" < /dev/null)
+          done <<< "$FUNCTIONS_DIRECTORIES"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::functions_directories names no folder."
+            exit 1
+          fi

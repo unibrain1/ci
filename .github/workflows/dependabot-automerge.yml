@@ -1,0 +1,198 @@
+# Reusable Dependabot auto-merge. The caller in each repo runs it on
+# pull_request. It merges a Dependabot PR only after each required check
+# passes. The rules are in docs/ci-workflows.md, section
+# "dependabot-automerge.yml".
+#
+# The job does not use GitHub native auto-merge, because a private repo on
+# GitHub Free has no branch protection. The job waits for the checks itself.
+# The names come from the required_checks key of .claude/project.md on the
+# base branch. A PR cannot change its own gate. With no key, the names come
+# from the branch protection. With no name from either source, nothing
+# merges.
+#
+# A failed gh call fails the job. It is not an empty answer. Three answers
+# are not failures: HTTP 404 for project.md, the gh pr checks message that no
+# checks are reported, and gh pr checks exit 8 (checks pending).
+#
+# A merge with GITHUB_TOKEN starts no other workflow. The push-to-main
+# workflows run at the next push by a person.
+name: dependabot-automerge
+
+on:
+  workflow_call:
+    inputs:
+      exclude:
+        description: "Dependency-name glob patterns, separated by spaces or commas. A PR that updates a match stays manual. The default holds the ci pin and the actions that handle a secret, a registry login, or a write token. The ci pin stays for a person to merge. It stops a merge. It does not stop the job from running the action code."
+        type: string
+        required: false
+        default: "unibrain1/ci* anthropics/claude-code-action trufflesecurity/trufflehog dependabot/fetch-metadata docker/*"
+      timeout_minutes:
+        description: "How long the job waits for the required checks, in minutes. At most 55: the job limit is 60."
+        type: number
+        required: false
+        default: 30
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    name: automerge
+    # A push by a person starts a run for another actor. That run cancels the
+    # running job (same concurrency group), and its own job skips. An
+    # upstream-sync PR has another author.
+    if: >-
+      github.actor == 'dependabot[bot]'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - name: Fetch metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Decide
+        id: decide
+        env:
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          # A grouped PR reports the highest update type of the group.
+          patterns="${EXCLUDE//,/ }"
+          deps="${DEPENDENCIES//,/ }"
+          # GitHub owner and repo names ignore case.
+          shopt -s nocasematch
+          read -r -a pattern_list <<< "$patterns"
+          read -r -a dep_list <<< "$deps"
+          for dep in "${dep_list[@]}"; do
+            for pattern in "${pattern_list[@]}"; do
+              # shellcheck disable=SC2053
+              if [[ "$dep" == $pattern ]]; then
+                echo "::notice::Manual merge: $dep matches the exclude pattern $pattern."
+                echo "merge=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          done
+          if [ "$ECOSYSTEM" = "github_actions" ]; then
+            echo "::notice::Merge after the checks: a github-actions update of any type."
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch | version-update:semver-minor)
+              echo "::notice::Merge after the checks: $ECOSYSTEM, $UPDATE_TYPE."
+              echo "merge=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::notice::Manual merge: $ECOSYSTEM update type is '${UPDATE_TYPE:-empty}', not patch or minor."
+              echo "merge=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Wait for the required checks, then merge
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          # stderr goes to a file, so that a gh warning does not go into the
+          # output that the job reads.
+          gh_err="$(mktemp)"
+          # gh pr checks exits 1 for an empty list, and a repo with no branch
+          # protection depends on that answer. With --json, gh exits 0 also for
+          # pending checks. Exit 8 (pending) is accepted for other gh versions.
+          # Do not call this inside $( ): the ::error:: line must reach the log.
+          fail_on_gh_checks_error() {
+            case "$1" in 0 | 8) return 0 ;; esac
+            grep -qE "no (required )?checks reported on the '.*' branch" "$gh_err" && return 0
+            echo "::error::gh pr checks failed (exit $1): $(tr '\r\n' '  ' < "$gh_err")"
+            exit 1
+          }
+
+          # The first source: required_checks in .claude/project.md on the
+          # base branch. It takes the first matching line, as
+          # other readers of this key do.
+          names=""
+          if content="$(gh api "repos/$REPO/contents/.claude/project.md?ref=$BASE_REF" --jq .content 2>"$gh_err")"; then
+            line="$(grep -m1 -E '^[[:space:]]*-[[:space:]]+required_checks:' <<< "$(printf '%s' "$content" | base64 -d)" || true)"
+            if [ -n "$line" ]; then
+              # Remove every backtick, so that one pair around the list and
+              # a pair around each name both work.
+              rest="${line#*:}"
+              names="${rest//'`'/}"
+              names="${names//,/$'\n'}"
+            fi
+          elif ! grep -q 'HTTP 404' "$gh_err"; then
+            # Only HTTP 404 permits the second source. GitHub gives it for an
+            # absent file, and also for an unknown ref or no access.
+            echo "::error::gh api failed to read .claude/project.md on the base branch: $(tr '\r\n' '  ' < "$gh_err")"
+            exit 1
+          fi
+          # The second source: the required checks of the branch protection.
+          # A check name there can hold a comma, so the list has one name on
+          # each line.
+          if [ -z "${names//[[:space:],]/}" ]; then
+            rc=0
+            names="$(gh pr checks "$PR" -R "$REPO" --required --json name --jq '[.[].name] | join("\n")' 2>"$gh_err")" || rc=$?
+            fail_on_gh_checks_error "$rc"
+          fi
+          required_names=()
+          while IFS= read -r raw; do
+            trimmed="$(printf '%s' "$raw" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+            [ -n "$trimmed" ] && required_names+=("$trimmed")
+          done <<< "$names"
+          if [ "${#required_names[@]}" -eq 0 ]; then
+            echo "::notice::Manual merge: this repo has no required check name (no required_checks key and no branch protection)."
+            exit 0
+          fi
+
+          deadline=$((SECONDS + TIMEOUT_MINUTES * 60))
+          while true; do
+            rc=0
+            json="$(gh pr checks "$PR" -R "$REPO" --json name,bucket 2>"$gh_err")" || rc=$?
+            fail_on_gh_checks_error "$rc"
+            [ -n "$json" ] || json="[]"
+            pending=""
+            for name in "${required_names[@]}"; do
+              state="$(jq -r --arg n "$name" '[.[] | select(.name == $n) | .bucket]
+                | if length == 0 then "missing"
+                  elif any(. == "fail" or . == "cancel" or . == "skipping") then "bad"
+                  elif all(. == "pass") then "pass"
+                  else "pending" end' <<< "$json")"
+              case "$state" in
+                pass) ;;
+                bad)
+                  echo "::notice::Manual merge: the required check '$name' did not pass."
+                  exit 0
+                  ;;
+                *) pending="$pending $name" ;;
+              esac
+            done
+            [ -z "$pending" ] && break
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::The required checks did not finish in $TIMEOUT_MINUTES minutes. Waiting for:$pending"
+              exit 1
+            fi
+            sleep "${POLL_SECONDS:-30}"
+          done
+
+          gh pr merge "$PR" -R "$REPO" --squash --match-head-commit "$HEAD_SHA"
+          echo "::notice::Merged PR $PR after ${#required_names[@]} required checks passed."

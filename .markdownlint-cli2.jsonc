@@ -1,0 +1,14 @@
+// markdownlint-cli2 settings. CI runs: npx markdownlint-cli2
+{
+  "config": {
+    "default": true,
+    // Prose wraps at about 80 columns, but tables and long links cannot.
+    "MD013": false,
+    // Different sections can repeat a heading, one for each workflow.
+    "MD024": { "siblings_only": true },
+    // A file can start with YAML front matter, not a heading.
+    "MD041": false
+  },
+  "globs": ["**/*.md"],
+  "ignores": ["node_modules/**"]
+}

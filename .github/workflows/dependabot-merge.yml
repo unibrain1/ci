@@ -1,0 +1,18 @@
+# Dependabot auto-merge for this repo. It calls the reusable workflow from the
+# same commit (./), so the job runs the file of the PR merge commit. On a PR
+# that bumps fetch-metadata, the new action code runs with the write token
+# before a person reads the PR. The default exclude list stops only the merge
+# of that PR, not the run. Accepted: the risk is small
+# (docs/ci-workflows.md, "dependabot-automerge.yml").
+name: Dependabot auto-merge
+on:
+  pull_request:
+jobs:
+  dependabot-automerge:
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    uses: ./.github/workflows/dependabot-automerge.yml

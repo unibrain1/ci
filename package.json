@@ -1,0 +1,16 @@
+{
+  "name": "ci-dev-tools",
+  "private": true,
+  "description": "Lint and validation tools for the CI of this repo. Not a published package.",
+  "scripts": {
+    "lint:md": "markdownlint-cli2"
+  },
+  "devDependencies": {
+    "markdownlint-cli2": "0.24.2"
+  },
+  "overrides": {
+    "micromark-extension-math": {
+      "katex": "^0.18.2"
+    }
+  }
+}

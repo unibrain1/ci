@@ -1,0 +1,369 @@
+# Reusable CI for the repos that build a container image. It
+# lints the Dockerfile, then builds the image for each platform. It pushes
+# the image to GHCR on a push to main and when a GitHub release is
+# published. A tag push publishes nothing: the job fails. A pull request
+# builds the image. It pushes the image only with push-pr-image.
+#
+# A run that pushes gives the image no tag, runs the smoke test of the repo
+# on that digest, and then adds the tags to the same digest. A run that does
+# not push tests a local linux/amd64 copy. With no script, it does not test.
+#
+# Each build gets the build args VERSION, REVISION, and CREATED.
+#
+# Keep the job names (name:) stable. A caller's check shows as
+# <caller job> / <job name>, and a rename breaks any required check that
+# names it.
+name: container-image
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "Image name without a tag. Empty gives ghcr.io/<owner>/<repo>. The job writes the name in lowercase."
+        type: string
+        required: false
+        default: ""
+      context:
+        description: "Build context folder."
+        type: string
+        required: false
+        default: "."
+      dockerfile:
+        description: "Path to the Dockerfile, from the repo root."
+        type: string
+        required: false
+        default: "Dockerfile"
+      platforms:
+        description: "Target platforms, with a comma between each two."
+        type: string
+        required: false
+        default: "linux/amd64,linux/arm64"
+      build-args:
+        description: "Build args for docker build, one NAME=value on each line. Empty gives no build args. Do not put a secret here: the image history shows each build arg. The job adds VERSION, REVISION, and CREATED last, and they win."
+        type: string
+        required: false
+        default: ""
+      smoke-test:
+        description: "Path to an executable script that tests the image, from the repo root. Empty gives scripts/smoke-test.sh, if that file exists. The script gets the env values IMAGE, VERSION, and REVISION."
+        type: string
+        required: false
+        default: ""
+      push-pr-image:
+        description: "Push the image of a pull request with the tag sha-<head commit>. A pull request from a fork or from Dependabot never pushes."
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  hadolint:
+    name: Lint (Dockerfile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+
+  build:
+    name: Build
+    needs: hadolint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # The values reach the shell only through env. The step accepts only
+      # the events and refs in the tag table of docs/ci-workflows.md. Each
+      # other event or ref stops the job, so no image gets a wrong tag or
+      # label. The errors do not print the values, because a newline in a
+      # value can start a workflow command.
+      - name: Tags
+        id: tags
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PUSH_PR_IMAGE: ${{ inputs.push-pr-image }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          IMAGE: ${{ inputs.image }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error::$1"
+            exit 1
+          }
+          image="${IMAGE:-ghcr.io/$REPOSITORY}"
+          image="$(printf '%s' "$image" | tr '[:upper:]' '[:lower:]')"
+          if ! [[ "$image" =~ ^[a-z0-9][a-z0-9._/-]*$ ]]; then
+            stop "The image name is not valid. Use letters, digits, and . _ / - only. Do not add a tag."
+          fi
+          num='(0|[1-9][0-9]*)'
+          # Each build gets the source and revision labels, a PR build too,
+          # so the repo and SHA checks come before the event check.
+          if ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            stop "The repository name is not owner/repo. The job writes no tags."
+          fi
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            stop "The commit SHA is not valid. The job writes no tags."
+          fi
+          commit="$SHA"
+          if [ "$EVENT" = "pull_request" ]; then
+            push=false
+            version="pr"
+            tags=""
+            if [ "$PUSH_PR_IMAGE" = "true" ] && [ "$HEAD_REPO" = "$REPOSITORY" ] \
+              && [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
+              if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                stop "The head SHA of the pull request is not valid. The job writes no tags."
+              fi
+              push=true
+              commit="$HEAD_SHA"
+              tags="$image:sha-$commit"
+            fi
+          elif [ "$EVENT" = "push" ]; then
+            if [ "$REF" != "refs/heads/main" ]; then
+              stop "The ref of the push is not main. Only a published GitHub release publishes a version. The job writes no tags."
+            fi
+            push=true
+            version=edge
+            tags="$image:edge"$'\n'"$image:sha-$commit"
+          elif [ "$EVENT" = "release" ]; then
+            if ! [[ "$REF" =~ ^refs/tags/v$num\.$num\.$num(-rc\.$num)?$ ]]; then
+              stop "The release tag is not vX.Y.Z or vX.Y.Z-rc.N. The job writes no tags."
+            fi
+            push=true
+            version="${REF#refs/tags/v}"
+            tags="$image:$version"
+            if [ -n "${BASH_REMATCH[4]}" ]; then
+              if [ "$PRERELEASE" != "true" ]; then
+                stop "The tag is vX.Y.Z-rc.N, but the release is not a pre-release. The job writes no tags."
+              fi
+            else
+              if [ "$PRERELEASE" != "false" ]; then
+                stop "The tag is vX.Y.Z, but the release is a pre-release. The job writes no tags."
+              fi
+              # latest and X.Y are candidates. "Add tags" drops each one
+              # that a higher release holds. The version tag stays last.
+              tags="$image:latest"$'\n'"$image:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"$'\n'"$tags"
+            fi
+          else
+            stop "The event is not pull_request, push, or release. The job writes no tags."
+          fi
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # A tool can match a running container to its repo by the source
+          # label. The value comes from the repo, not the image input.
+          labels="org.opencontainers.image.source=https://github.com/$REPOSITORY"
+          labels="$labels"$'\n'"org.opencontainers.image.revision=$commit"
+          labels="$labels"$'\n'"org.opencontainers.image.created=$created"
+          if [ "$EVENT" != "pull_request" ]; then
+            labels="$labels"$'\n'"org.opencontainers.image.version=$version"
+          fi
+          {
+            echo "push=$push"
+            echo "commit=$commit"
+            echo "image=$image"
+            echo "version=$version"
+            echo "tags<<TAGS_EOF"
+            if [ -n "$tags" ]; then
+              printf '%s\n' "$tags"
+            fi
+            echo "TAGS_EOF"
+            echo "labels<<LABELS_EOF"
+            printf '%s\n' "$labels"
+            echo "LABELS_EOF"
+            echo "args<<ARGS_EOF"
+            printf '%s\n' "VERSION=$version" "REVISION=$commit" "CREATED=$created"
+            echo "ARGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # A release tag can point to a commit that never reached main.
+      - name: Check the release commit
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ steps.tags.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if ! status="$(gh api "repos/$REPOSITORY/compare/main...$COMMIT" --jq .status)"; then
+            echo "::error::The job cannot compare the release commit with main. It publishes nothing."
+            exit 1
+          fi
+          if [ "$status" != "behind" ] && [ "$status" != "identical" ]; then
+            echo "::error::The release commit is not on main. The job publishes nothing."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tags.outputs.commit }}
+          persist-credentials: false
+
+      - name: Find the smoke test
+        id: smoke
+        env:
+          SMOKE_TEST: ${{ inputs.smoke-test }}
+        run: |
+          set -euo pipefail
+          script="${SMOKE_TEST:-scripts/smoke-test.sh}"
+          if [ -z "$SMOKE_TEST" ] && [ ! -e "$script" ] && [ ! -L "$script" ]; then
+            echo "::notice::The repo has no scripts/smoke-test.sh. The job does not test the image."
+            script=""
+          elif [ ! -f "./$script" ]; then
+            echo "::error::The smoke test script is not a file in the repo. Check the smoke-test input."
+            exit 1
+          elif [ ! -x "./$script" ]; then
+            echo "::error::The smoke test script is not executable. Run git update-index --chmod=+x on it."
+            exit 1
+          fi
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: steps.tags.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A push gives the image a digest but no tag. "Add tags" adds the tags
+      # after the smoke test.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          outputs: ${{ steps.tags.outputs.push == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.tags.outputs.image) || '' }}
+          labels: ${{ steps.tags.outputs.labels }}
+          # The last value of a build arg wins, so the fixed args come last.
+          build-args: |
+            ${{ inputs.build-args }}
+            ${{ steps.tags.outputs.args }}
+          cache-from: type=gha
+          # Only a push to main writes the cache. The entries of a PR or a
+          # release fill the cache quota and evict the cache of main.
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
+
+      # With no push there is no digest to pull. This build uses the cache of
+      # the build before it, and loads a linux/amd64 copy into the local Docker.
+      - name: Load the image for the smoke test
+        if: steps.tags.outputs.push != 'true' && steps.smoke.outputs.script != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          tags: smoke-test:local
+          labels: ${{ steps.tags.outputs.labels }}
+          build-args: |
+            ${{ inputs.build-args }}
+            ${{ steps.tags.outputs.args }}
+          cache-from: type=gha
+
+      - name: Smoke test
+        if: steps.smoke.outputs.script != ''
+        env:
+          SCRIPT: ${{ steps.smoke.outputs.script }}
+          IMAGE: ${{ steps.tags.outputs.push == 'true' && format('{0}@{1}', steps.tags.outputs.image, steps.build.outputs.digest) || 'smoke-test:local' }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          REVISION: ${{ steps.tags.outputs.commit }}
+        run: |
+          set -euo pipefail
+          "./$SCRIPT"
+
+      # The version tag comes last. If this step fails before that tag, a new
+      # run can start again, because the version does not exist yet.
+      - name: Add tags
+        if: steps.tags.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          IMAGE: ${{ steps.tags.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          stop() {
+            echo "::error::$1"
+            exit 1
+          }
+          line=""
+          newer=false
+          newer_in_line=false
+          if [ "$EVENT" = "release" ]; then
+            if out="$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1)"; then
+              stop "The version tag exists in the registry. The job does not replace it."
+            fi
+            # Only this line proves that the tag is absent. A network or login
+            # error proves nothing.
+            absent=false
+            while IFS= read -r text; do
+              if [[ "$text" == *"$IMAGE:$VERSION: not found" ]]; then
+                absent=true
+              fi
+            done <<< "$out"
+            if [ "$absent" != "true" ]; then
+              printf '%s\n' "$out" | sed 's/^/docker: /'
+              stop "The job cannot find out if the version tag exists. It adds no tags."
+            fi
+          fi
+          # A pre-release has no latest or X.Y candidate, so it needs no list.
+          if [ "$EVENT" = "release" ] && [[ "$VERSION" != *-* ]]; then
+            if ! releases="$(gh api --paginate "repos/$REPOSITORY/releases" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"; then
+              stop "The job cannot get the list of releases. It adds no tags."
+            fi
+            # A list without this release is not complete, and can move
+            # latest back.
+            if ! grep -qxF "v$VERSION" <<< "$releases"; then
+              stop "The list of releases does not have this release. It adds no tags."
+            fi
+            IFS=. read -r major minor patch <<< "$VERSION"
+            line="$major.$minor"
+            num='(0|[1-9][0-9]*)'
+            while IFS= read -r text; do
+              [[ "$text" =~ ^v$num\.$num\.$num$ ]] || continue
+              a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}"
+              if ((a == major && b == minor && c > patch)); then
+                newer_in_line=true
+                newer=true
+              elif ((a > major || (a == major && b > minor))); then
+                newer=true
+              fi
+            done <<< "$releases"
+          fi
+          # The Tags step checked each character of the tags, so the split on
+          # white space is safe.
+          for tag in $TAGS; do
+            if [ "$tag" = "$IMAGE:latest" ] && [ "$newer" = "true" ]; then
+              echo "A higher release exists. latest does not move."
+              continue
+            fi
+            if [ "$tag" = "$IMAGE:$line" ] && [ "$newer_in_line" = "true" ]; then
+              echo "A higher patch release exists. X.Y does not move."
+              continue
+            fi
+            docker buildx imagetools create --prefer-index=false -t "$tag" "$IMAGE@$DIGEST"
+          done

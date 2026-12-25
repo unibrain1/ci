@@ -1,0 +1,115 @@
+# The CI of this repo. Branch protection on main requires the jobs "lint" and
+# "test (ubuntu-24.04)". Keep the job names stable: a rename breaks the
+# required checks.
+name: self-test
+
+on:
+  pull_request:
+    branches: [main, "milestone/**"]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.5
+          cache: npm
+
+      - name: Install lint tools
+        # No package runs an install script.
+        run: npm ci --ignore-scripts
+
+      - name: Action pins
+        run: .github/scripts/check-action-pins.sh
+
+      - name: shellcheck
+        # The pinned version is the version that README.md names for a local
+        # install, so local lint and CI lint give the same findings. The
+        # actionlint step below uses the same binary for the run blocks.
+        env:
+          SHELLCHECK_VERSION: 0.12.0
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${tarball}"
+          echo "${SHELLCHECK_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          shellcheck="$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          echo "SHELLCHECK_BIN=$shellcheck" >> "$GITHUB_ENV"
+          "$shellcheck" --version | head -n 2
+          "$shellcheck" tests/*.sh tests/*/*.sh .github/scripts/*.sh
+
+      - name: actionlint
+        # -shellcheck names the pinned binary. Without it, actionlint uses
+        # the runner's shellcheck, which can give other findings. An empty
+        # value turns the shellcheck check off, so the :? guard in the run
+        # block stops the step when the value is empty.
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          : "${SHELLCHECK_BIN:?the shellcheck step did not set SHELLCHECK_BIN}"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color -shellcheck "$SHELLCHECK_BIN"
+
+      - name: yamllint
+        run: |
+          python3 -m pip install --user --quiet yamllint==1.38.0
+          python3 -m yamllint --strict .
+
+      - name: markdownlint
+        run: npx --no-install markdownlint-cli2
+
+      - name: JSON
+        run: |
+          status=0
+          while IFS= read -r -d '' file; do
+            jq empty "$file" || { echo "Invalid JSON: $file" >&2; status=1; }
+          done < <(find . -name '*.json' -not -path './node_modules/*' -print0)
+          exit "$status"
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # No macOS job: the macOS runner queue often passed the job timeout.
+        # A Mac with Homebrew bash 5 runs the same bash as this job.
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Git identity for test repos
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+
+      - name: Tests
+        run: bash tests/run.sh

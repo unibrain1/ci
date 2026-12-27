@@ -89,7 +89,8 @@ stop_script() {
 run_stop() {
     local script="$1"
     shift
-    SOUT="$(env -i PATH="$PATH" PR_TITLE="feat: x" PR_DRAFT=false EVENT_ACTION=opened "$@" bash "$script" 2>&1)"
+    # BASE_OK=true: test-review-base-branch.sh tests the base-branch rule.
+    SOUT="$(env -i PATH="$PATH" PR_TITLE="feat: x" PR_DRAFT=false EVENT_ACTION=opened BASE_OK=true "$@" bash "$script" 2>&1)"
     SRC=$?
 }
 

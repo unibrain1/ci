@@ -103,7 +103,8 @@ read_filter() {
 #     "--comments" anywhere.
 #   - The Claude step has an if: or continue-on-error, so the model could
 #     run after the fetch step fails. The lookup guard of the fetch step is
-#     allowed here too, with the same text.
+#     allowed here too, with the same text, and so are the too-large guards
+#     (see unguard_claude).
 #   - The Claude step has a with: key other than claude_code_oauth_token,
 #     allowed_bots, settings, claude_args, and prompt.
 #     test-review-allowed-bots.sh checks the allowed_bots value. Or a
@@ -151,6 +152,13 @@ check_file() {
             sub(/\n        if: env\.LOOKUP_ONLY != \x27true\x27\n/, "\n", t)
             return t
         }
+        # unguard_claude: the Claude step can also have one of the two
+        # too-large guards. Each one keeps the implicit success().
+        function unguard_claude(t) {
+            sub(/\n        if: env\.LOOKUP_ONLY != \x27true\x27 && steps\.diff\.outputs\.too_large != \x27true\x27\n/, "\n", t)
+            sub(/\n        if: steps\.diff\.outputs\.too_large != \x27true\x27\n/, "\n", t)
+            return unguard(t)
+        }
         function close_fetch() {
             if (!f) return
             if (!fjq) print file ":" f " fetch step does not run TRUSTED_COMMENTS_JQ into comments.jsonl"
@@ -187,7 +195,7 @@ check_file() {
             need("only source of PR comments", "the only-source rule")
             deny("gh pr view"); deny("gh pr list"); deny("gh api"); deny("--comments")
             # The step text starts at "      - ", so an if: above uses: counts.
-            if (unguard(sseg) ~ /\n        ["\x27]?if["\x27]? *:/) print file ":" c " Claude step has an if:"
+            if (unguard_claude(sseg) ~ /\n        ["\x27]?if["\x27]? *:/) print file ":" c " Claude step has an if:"
             if (sseg ~ /\n        ["\x27]?continue-on-error["\x27]? *:/) print file ":" c " Claude step has continue-on-error"
             if (ntools != 1) print file ":" c " Claude step has " ntools + 0 " --allowedTools lines, not 1"
             if (tools != want) print file ":" c " --allowedTools is not the allowed list: " tools

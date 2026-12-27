@@ -156,9 +156,9 @@ it does not run. This comes from GitHub and from `claude-code-action`:
    are different, the action skips the review. A PR that edits a Claude
    workflow is never reviewed by Claude (Registry #1919).
 
-The review gate passes with a warning only when the PR changes nothing but
-workflow files, or when a user who can write adds the `person-reviewed` label
-after they read the PR. A PR that changes the review caller and a code file
+For such a PR, the review gate passes with a warning only when the PR changes
+nothing but workflow files, or when a user who can write adds the
+`person-reviewed` label after they read the PR. A PR that changes the review caller and a code file
 fails: split it. If only `main` changed the file, the branch has an old copy.
 Then the gate fails. See [When the caller file changes](#when-the-caller-file-changes).
 
@@ -188,8 +188,8 @@ A Claude Code review on a pull request, and on demand from a comment.
 
 | Job ID | Runs for |
 | --- | --- |
-| `pr-to-milestone-review` | Every push to a PR into a milestone branch, an ad hoc PR straight to the default branch, or a PR into a branch that `extra_base_branches` lists. Also `workflow_dispatch`. A `[skip-review]` or `[WIP]` title fails the job. A Dependabot PR is skipped. An unrelated label runs the job, and the job copies the last result or does the review (see the label row below). |
-| `milestone-review` | A milestone PR into the default branch, on open, ready for review, or the `deep-review` label. A draft, a `[skip-review]` or `[WIP]` title, and a push fail the job. Each other label runs the job, and the job copies the last result or does the review (see the label row below). |
+| `pr-to-milestone-review` | Every push to a PR into a milestone branch, an ad hoc PR straight to the default branch, or a PR into a branch that `extra_base_branches` lists. Also `workflow_dispatch`. A `[skip-review]` or `[WIP]` title fails the job, and so does an [unexpected base branch](#unexpected-base-branch) with a head that is not `milestone/*`. A Dependabot PR into an accepted base is skipped. An unrelated label runs the job, and the job copies the last result or does the review (see the label row below). |
+| `milestone-review` | A milestone PR into the default branch, on open, ready for review, or the `deep-review` label. A draft, a `[skip-review]` or `[WIP]` title, and a push fail the job. An [unexpected base branch](#unexpected-base-branch) with a `milestone/*` head also fails the job. Each other label runs the job, and the job copies the last result or does the review (see the label row below). |
 | `comment-deep-review` | A `@claude deep-review` comment from the repo owner (OWNER), an org member (MEMBER), or a collaborator (COLLABORATOR). |
 
 ### Skipped reviews and limits
@@ -205,8 +205,11 @@ what to do:
 | `[WIP]` in the PR title | `pr-to-milestone-review`, `milestone-review` | The check fails. Remove the tag, then push. For a milestone PR, add the `deep-review` label instead of a push. |
 | A draft PR | `milestone-review` | The check fails. Mark the PR ready for review. |
 | A push to a milestone PR (`synchronize`) | `milestone-review` | The check fails for the new head. No deep review runs on a push, because it uses the milestone model each time. Add the `deep-review` label to review the head. If the label is on the PR, remove it and add it again. |
-| A label event | `pr-to-milestone-review`, `milestone-review` | The `person-reviewed` label, and `deep-review` on a milestone PR, run the review. For another label (an unrelated label), `Check the last review` runs after the stop steps and `Check extra_allowed_tools`. That step copies the result of the newest completed run of the job on the head, and ignores skipped and cancelled runs: the check passes only when that run passed, and no model review starts. With no such run, the label run does the full review itself. A re-run of a label run also does the full review. A failed lookup fails the check. In `pr-to-milestone-review`, a label other than `person-reviewed` on a Dependabot PR is skipped. |
-| A Dependabot PR | `pr-to-milestone-review` | The job is skipped. This is the stated way to pass. Dependabot runs have no `CLAUDE_CODE_OAUTH_TOKEN`, so no review can run. |
+| An unexpected base branch, head not `milestone/*` | `pr-to-milestone-review` | The check fails, also for a Dependabot PR. Change the base to an accepted branch, then push. |
+| An unexpected base branch, `milestone/*` head | `milestone-review` | The check fails. Change the base to the default branch, then add the `deep-review` label. |
+| A PR diff that GitHub refuses as too large | All three review jobs | No model review runs, and the check fails. See [Diff too large](#diff-too-large). |
+| A label event | `pr-to-milestone-review`, `milestone-review` | The `person-reviewed` label, and `deep-review` on a milestone PR, run the review. For another label (an unrelated label), `Check the last review` runs after the stop steps and `Check extra_allowed_tools`. That step copies the result of the newest completed run of the job on the head, and ignores skipped and cancelled runs: the check passes only when that run passed, and no model review starts. With no such run, the label run does the full review itself. A re-run of a label run also does the full review. A failed lookup fails the check. In `pr-to-milestone-review`, a label other than `person-reviewed` on a Dependabot PR into an accepted base is skipped. |
+| A Dependabot PR into an accepted base | `pr-to-milestone-review` | The job is skipped. This is the stated way to pass. Dependabot runs have no `CLAUDE_CODE_OAUTH_TOKEN`, so no review can run. |
 
 An unrelated label must not skip the job. Each label event makes a new check
 run of each job on the head, and the check rollup shows only the newest run
@@ -236,9 +239,12 @@ the check shows the newest run.
 The Gate can also pass with no model review, when the branch or its base
 branch changed the review workflow. It does so for a PR that changes only
 workflow files, on a label run and on the `opened` run. It also does so for
-the `person-reviewed` label from a user who can write to the repo.
+the `person-reviewed` label from a user who can write to the repo. The same
+label passes a PR with a diff that is too large (see
+[Diff too large](#diff-too-large)).
 
-On a Dependabot PR, `pr-to-milestone-review` skips an unrelated label. A
+On a Dependabot PR into an accepted base, `pr-to-milestone-review` skips an
+unrelated label. A
 person can push to a Dependabot PR and get a failed review. A later
 unrelated label is skipped, so it can hide that failure. This risk is
 accepted.
@@ -253,6 +259,52 @@ and the PR. In the two `pull_request` jobs, a push (`synchronize`) cancels
 the running review of that PR. A label event, or a comment request in
 `comment-deep-review`, waits and never cancels a running review. Only one
 run can wait in a group, so a later waiting run replaces an earlier one.
+
+#### Unexpected base branch
+
+A base branch is accepted when it is the default branch, a `milestone/*`
+branch, or a branch that `extra_base_branches` lists. Each other base is
+unexpected. For such a PR, the job that would review the head if the base were
+the default branch runs, and fails at `Stop a skipped review`. A skipped job
+there would pass the required check.
+
+A change of the base branch starts no run, because the caller does not listen
+for it. So the failed check stays on the head until a new review run, for
+example a push, or the `deep-review` label for a milestone PR. A `workflow_dispatch` run does not
+check the base, because it does a real review.
+
+#### Diff too large
+
+GitHub refuses the diff of a very large PR (more than 20,000 lines or 300
+files). Only the
+model reads the diff, so the step `Check the diff size` in each review job reads
+it first, with `gh pr diff`. When GitHub answers `PullRequest.diff too_large`:
+
+- The Claude step does not run.
+- `Post review` posts one comment with the cause and no verdict line.
+- The `Gate` step fails. In `pr-to-milestone-review` and `milestone-review`, it
+  passes only on a `labeled` event for the `person-reviewed` label, from a user
+  with the permission `admin`, `maintain`, or `write`.
+
+To merge such a PR:
+
+1. A person reviews the PR.
+2. A user who can write to the repo adds the `person-reviewed` label. If the
+   label is on the PR, remove it and add it again. A push needs a new label
+   event.
+3. A person merges the PR by hand. The PR has no verdict line, so a tool that
+   merges on the verdict does not merge it on its own.
+
+For a large diff, a `comment-deep-review` run cannot pass, because it never gets a label event.
+The label event runs the review job of the PR.
+
+Each other error of `gh pr diff` fails the step. The label does not clear that
+failure. Re-run the job.
+
+The rules for a [changed or old review workflow file](#when-the-caller-file-changes)
+come first. The label for a large diff does not pass a PR that those rules
+fail. A PR that those rules pass because it changes only
+workflow files also passes.
 
 ### Files that the review did not read
 
@@ -277,7 +329,7 @@ the files that the model read.
 | `milestone_model` | string | `fable` | Model for `milestone-review` and `comment-deep-review`. |
 | `extra_allowed_tools` | string | `""` | Comma-separated tools added to `--allowedTools` in each job. Each job fails at its "Check extra_allowed_tools" step when the list has a rule that reads PR comments, a git rule, or a bare `Read`, `Grep`, or `Glob`. The rejected forms are in "Comment trust". |
 | `extra_instructions` | string | `""` | Text added to each prompt, under the heading "Project instructions". |
-| `extra_base_branches` | string | `""` | Comma-separated names of more base branches whose PRs get `pr-to-milestone-review`, for example `staging`. Use full names (case is ignored), with no spaces and no wildcards. Do not list the default branch. A PR into a branch that the list does not match skips the review, and a skipped check passes. See [Listed base branches](#listed-base-branches). |
+| `extra_base_branches` | string | `""` | Comma-separated names of more base branches whose PRs get `pr-to-milestone-review`, for example `staging`. Use full names (case is ignored), with no spaces and no wildcards. Do not list the default branch. A PR into a branch that the list does not match fails the review check (see [Unexpected base branch](#unexpected-base-branch)). See [Listed base branches](#listed-base-branches). |
 
 #### Listed base branches
 
@@ -393,7 +445,9 @@ The rules are:
   need text from an owner, a member, or a collaborator. `milestone-review`
   needs a `milestone/*` head branch, so an upstream-sync PR does not start it.
 - Dependabot PRs stay skipped in the job `if:`. A Dependabot run gets only
-  Dependabot secrets, so `CLAUDE_CODE_OAUTH_TOKEN` is empty there.
+  Dependabot secrets, so `CLAUDE_CODE_OAUTH_TOKEN` is empty there. The
+  exception is an [unexpected base branch](#unexpected-base-branch): the job
+  runs and fails.
 
 A caller repo gets the same value. In a caller, a `github-actions[bot]` PR
 comes only from a workflow of that repo.
@@ -800,7 +854,8 @@ at the merge base of the head and the default branch:
     not have as many lines as the PR reports (the files API lists at most
     3000 files). A renamed file counts with its old path too.
 
-  `Post review` posts no note, so the PR gets no verdict line. A tool that
+  `Post review` posts no note (except for a [diff that is too
+  large](#diff-too-large)), so the PR gets no verdict line. A tool that
   merges on the verdict must then ask a person to confirm the person review.
   The label does not stop the repo owner: the owner can write to the repo and merge a PR with no review.
   It records a person decision.
@@ -814,7 +869,7 @@ at the merge base of the head and the default branch:
 The step checks `claude-review.yml` in the same way. With no execution
 file and no edited or stale result, the action did not run or stopped
 before it started Claude. A failed lookup also gives this result. The
-`Gate` step fails and points to the log of the Claude review step.
+`Gate` step fails and points to the run.
 `Post review` posts a note with the run link when the Claude step ran and
 stopped early. When an earlier step failed or the run was cancelled, the
 Claude step was skipped or cancelled, and `Post review` posts no note.

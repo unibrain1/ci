@@ -12,10 +12,12 @@
 # no answer, so the guard fails closed. The steps "Post review" and "Gate"
 # read its result and give the matching message. The test checks four things
 # for each of the 3 review jobs:
-#   - structure: the steps are in the right order, and the Gate calls no gh
+#   - structure: the steps are in the right order, and the Gate calls gh only
+#     in the edited case and in person_label
 #   - match: the step gives edited, stale, or none for each blob case
 #   - post and gate: each result gives the right comment and exit code. Post
-#     review also posts nothing when the Claude step did not run.
+#     review also posts nothing when the Claude step did not run, except for a
+#     diff that is too large (test-review-large-diff.sh).
 #   - valid output: Post review posts the review with its verdict line for 0
 #     and 2 blocking findings. When gh pr comment fails, the step fails and
 #     records post_failed, not ok.
@@ -260,15 +262,16 @@ ENV
             fail "$job: Post review, Gate, and match steps have the exact env lines" "missing:$env_bad"
         fi
 
-        # The Gate reads outputs only, except in the edited case,
-        # where it reads the changed files and the label sender. A gh
+        # The Gate reads outputs only, except in the edited case, where
+        # it reads the changed files, and in person_label, which reads the
+        # permission of the label sender. A gh
         # call anywhere else could fail for a reason that has nothing to do
         # with the review.
-        grep_gh="$(step_run "$g" | awk '/^ *edited\)$/ { skip = 1 } !skip { print } skip && /^ *;;$/ { skip = 0 }' | grep -v '^ *#' | grep -E '(^|[^A-Za-z0-9_./-])gh[[:space:]]' || true)"
+        grep_gh="$(step_run "$g" | awk '/^person_label\(\) \{$/ { fn = 1 } /^ *edited\)$/ { skip = 1 } !skip && !fn { print } skip && /^ *;;$/ { skip = 0 } fn && /^\}$/ { fn = 0 }' | grep -v '^ *#' | grep -E '(^|[^A-Za-z0-9_./-])gh[[:space:]]' || true)"
         if [ -z "$grep_gh" ] && [ -n "$(step_run "$g")" ]; then
-            pass "$job: Gate run: block has no gh call outside the edited case"
+            pass "$job: Gate run: block has no gh call outside the edited case and person_label"
         else
-            fail "$job: Gate run: block has no gh call outside the edited case" "found: $grep_gh"
+            fail "$job: Gate run: block has no gh call outside the edited case and person_label" "found: $grep_gh"
         fi
 
         this_run="$(step_run "$m")"

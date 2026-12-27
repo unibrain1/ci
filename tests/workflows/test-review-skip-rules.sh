@@ -6,6 +6,8 @@
 #   - pr-to-milestone-review: a [skip-review] or [WIP] title fails in the
 #     first step, "Stop a skipped review". Dependabot stays skipped in the
 #     job if:. test-review-label-lookup.sh tests a label event.
+#     The if: also accepts a base branch that extra_base_branches lists. The
+#     input is empty by default, so other callers do not change.
 #   - milestone-review: a [skip-review] or [WIP] title, a draft, and a push
 #     (synchronize) fail in "Stop a skipped review". The job if: has no
 #     draft or title rule. test-review-label-lookup.sh tests a label event.
@@ -134,6 +136,20 @@ lacks_text "pr-to-milestone-review: the if: has no [WIP] rule" "[WIP]" "$PRIF"
 has_text "pr-to-milestone-review: the if: still skips Dependabot" "github.actor != 'dependabot[bot]'" "$PRIF"
 has_text "pr-to-milestone-review: a label event runs the job for person-reviewed" "github.event.label.name == 'person-reviewed'" "$PRIF"
 has_text "pr-to-milestone-review: the if: has a label clause" "github.event.action != 'labeled'" "$PRIF"
+
+# The commas around both values make the match exact: staging does not match
+# staging-2, and the empty default matches no branch.
+has_text "pr-to-milestone-review: the if: accepts a listed base branch, by exact name" \
+    "contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref))" "$PRIF"
+# The clause must stay inside the pull_request group. Outside it, an event with
+# no pull request has an empty base.ref, and the empty default then matches.
+has_text "pr-to-milestone-review: the listed-branch clause is in the pull_request group" \
+    "!startsWith(github.event.pull_request.head.ref, 'milestone/') ) || contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref)) ) && (" \
+    "$(printf '%s' "$PRIF" | tr -s ' \n' ' ')"
+check "extra_base_branches is empty by default" ruby -ryaml -e '
+    on = YAML.load_file(ARGV[0])[true]
+    exit on["workflow_call"]["inputs"]["extra_base_branches"]["default"] == ""
+' "$REVIEW"
 
 lacks_text "milestone-review: the if: has no draft rule" "draft" "$MSIF"
 lacks_text "milestone-review: the if: has no [skip-review] rule" "[skip-review]" "$MSIF"

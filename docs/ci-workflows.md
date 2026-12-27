@@ -188,7 +188,7 @@ A Claude Code review on a pull request, and on demand from a comment.
 
 | Job ID | Runs for |
 | --- | --- |
-| `pr-to-milestone-review` | Every push to a PR into a milestone branch, or an ad hoc PR straight to the default branch. Also `workflow_dispatch`. A `[skip-review]` or `[WIP]` title fails the job. A Dependabot PR is skipped. An unrelated label runs the job, and the job copies the last result or does the review (see the label row below). |
+| `pr-to-milestone-review` | Every push to a PR into a milestone branch, an ad hoc PR straight to the default branch, or a PR into a branch that `extra_base_branches` lists. Also `workflow_dispatch`. A `[skip-review]` or `[WIP]` title fails the job. A Dependabot PR is skipped. An unrelated label runs the job, and the job copies the last result or does the review (see the label row below). |
 | `milestone-review` | A milestone PR into the default branch, on open, ready for review, or the `deep-review` label. A draft, a `[skip-review]` or `[WIP]` title, and a push fail the job. Each other label runs the job, and the job copies the last result or does the review (see the label row below). |
 | `comment-deep-review` | A `@claude deep-review` comment from the repo owner (OWNER), an org member (MEMBER), or a collaborator (COLLABORATOR). |
 
@@ -277,6 +277,16 @@ the files that the model read.
 | `milestone_model` | string | `fable` | Model for `milestone-review` and `comment-deep-review`. |
 | `extra_allowed_tools` | string | `""` | Comma-separated tools added to `--allowedTools` in each job. Each job fails at its "Check extra_allowed_tools" step when the list has a rule that reads PR comments, a git rule, or a bare `Read`, `Grep`, or `Glob`. The rejected forms are in "Comment trust". |
 | `extra_instructions` | string | `""` | Text added to each prompt, under the heading "Project instructions". |
+| `extra_base_branches` | string | `""` | Comma-separated names of more base branches whose PRs get `pr-to-milestone-review`, for example `staging`. Use full names (case is ignored), with no spaces and no wildcards. Do not list the default branch. A PR into a branch that the list does not match skips the review, and a skipped check passes. See [Listed base branches](#listed-base-branches). |
+
+#### Listed base branches
+
+- A listed branch needs the caller file of the default branch. After a caller
+  change merges, merge the default branch into each listed branch. Until then,
+  a PR from a branch cut from it fails the Gate as stale.
+- A check result belongs to the head commit, not to the base branch. When one
+  head has a PR into a listed branch and a PR into the default branch, read the
+  newest review on the default-branch PR before you merge it.
 
 The model defaults are aliases. An alias resolves inside the Claude Code
 version that the pinned `claude-code-action` installs. So a new model arrives

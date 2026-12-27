@@ -24,13 +24,19 @@ name: Claude Code Review
 # A skipped job passes a required check. So a case that must not
 # pass never skips in the job if:. The job runs, and its "Stop a skipped
 # review" step fails it, with a message:
-#   pr-to-milestone-review : a [skip-review] or [WIP] title.
-#   milestone-review       : a [skip-review] or [WIP] title, a draft PR, and a push
-#                            (synchronize). A push is not reviewed. The
+#   pr-to-milestone-review : a [skip-review] or [WIP] title, and an
+#                            unexpected base branch with a head that is not
+#                            milestone/*.
+#   milestone-review       : a [skip-review] or [WIP] title, a draft PR, a push
+#                            (synchronize), and an unexpected base branch with
+#                            a milestone/* head. A push is not reviewed. The
 #                            deep-review label starts a review of the new head.
+# An unexpected base branch is one that is not the default branch, not
+# milestone/*, and not in extra_base_branches. A change of the base branch
+# starts no run, so the failed check stays on the head.
 # Dependabot PRs stay skipped in the job if: (see "Bot actors"). A Dependabot
 # PR runs with no CLAUDE_CODE_OAUTH_TOKEN, so no review is the stated way to
-# pass.
+# pass. An unexpected base branch is the exception: the job runs and fails.
 # comment-deep-review runs on each request from an OWNER, MEMBER, or
 # COLLABORATOR.
 #
@@ -45,7 +51,7 @@ name: Claude Code Review
 # does the full review. Each other result, or a failed lookup,
 # fails the check. A re-run of a label run does the full review. The step reads the check runs, so these jobs and each caller job
 # need `checks: read`. In pr-to-milestone-review, a label on a Dependabot PR
-# stays skipped (only person-reviewed runs the job there).
+# into an accepted base stays skipped (only person-reviewed runs the job there).
 # comment-deep-review runs only on
 # issue_comment, and its check runs go to the default branch, so a label
 # does not change its result.
@@ -143,6 +149,15 @@ name: Claude Code Review
 #   verdict line, open an HTML comment, or start a fake heading from a
 #   finding.
 #
+# Diff too large:
+#   GitHub refuses a PR diff of more than 20,000 lines or 300 files, and only
+#   the model reads the diff. So the "Check the diff size" step of each review
+#   job reads it first. On that refusal, no model runs, Post review posts the cause with no verdict line,
+#   and the Gate fails. In the two pull_request jobs, the Gate passes on a
+#   person-reviewed label event from a user who can write. A comment run fails:
+#   it gets no label event. Each other diff error fails the step, and the label
+#   does not clear it. The edited and stale rules below come first.
+#
 # Missing structured output:
 #   With --json-schema set, the pinned action fails its step when Claude
 #   returns no structured output. Post review and Gate use `if: always()`,
@@ -164,7 +179,7 @@ name: Claude Code Review
 #   the blob at the merge base of the head and the default branch:
 #   - edited: the branch or its base branch changed the file after the
 #     split from the default branch. The skip is expected.
-#     Post review posts no note. The Gate passes with a warning only when
+#     Post review posts no note, except for a diff that is too large. The Gate passes with a warning only when
 #     each changed file of the PR is a workflow file, or when a person
 #     added the person-reviewed label. A PR that changes the
 #     caller and another file fails first, and the label does not help
@@ -177,9 +192,10 @@ name: Claude Code Review
 #   With no execution file and no edited or stale result, the action did
 #   not run or stopped before it started Claude. A failed
 #   lookup also gives this result, so the Gate fails closed. The Gate
-#   fails and points to the action step log. Post review posts a note
+#   fails and points to the run. Post review posts a note
 #   only when the Claude step ran (outcome success or failure). After an
-#   earlier failure or a cancel, a note would repeat the real error.
+#   earlier failure or a cancel, a note would repeat the real error. A diff
+#   that is too large always gets its own note, in place of the notes above.
 #
 # allowedTools for each review job has no package manager or linter. A
 # project's own lint and test suite already catches what they would catch.
@@ -278,19 +294,29 @@ jobs:
       (
         github.event_name == 'pull_request' &&
         (
-          startsWith(github.event.pull_request.base.ref, 'milestone/') ||
           (
-            github.event.pull_request.base.ref == github.event.repository.default_branch &&
-            !startsWith(github.event.pull_request.head.ref, 'milestone/')
+            (
+              startsWith(github.event.pull_request.base.ref, 'milestone/') ||
+              (
+                github.event.pull_request.base.ref == github.event.repository.default_branch &&
+                !startsWith(github.event.pull_request.head.ref, 'milestone/')
+              ) ||
+              contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref))
+            ) &&
+            (
+              github.event.action != 'labeled' ||
+              github.event.label.name == 'person-reviewed' ||
+              github.event.pull_request.user.login != 'dependabot[bot]'
+            ) &&
+            github.actor != 'dependabot[bot]'
           ) ||
-          contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref))
-        ) &&
-        (
-          github.event.action != 'labeled' ||
-          github.event.label.name == 'person-reviewed' ||
-          github.event.pull_request.user.login != 'dependabot[bot]'
-        ) &&
-        github.actor != 'dependabot[bot]'
+          (
+            !startsWith(github.event.pull_request.base.ref, 'milestone/') &&
+            github.event.pull_request.base.ref != github.event.repository.default_branch &&
+            !contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref)) &&
+            !startsWith(github.event.pull_request.head.ref, 'milestone/')
+          )
+        )
       ) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -319,8 +345,14 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          # A GitHub expression, not a shell match: GitHub ignores case.
+          BASE_OK: ${{ startsWith(github.event.pull_request.base.ref, 'milestone/') || (github.event.pull_request.base.ref == github.event.repository.default_branch && !startsWith(github.event.pull_request.head.ref, 'milestone/')) || contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref)) }}
         run: |
           set -euo pipefail
+          if [ "${BASE_OK:-}" != "true" ]; then
+            echo "::error::No review runs for a PR into this base branch, so the check fails. Change the base to the default branch, a milestone/* branch, or a branch in extra_base_branches. Then push a commit."
+            exit 1
+          fi
           case "$PR_TITLE" in
             *'[skip-review]'*)
               echo "::error::The PR title has [skip-review]. No review runs for this PR, so the check fails. Remove the tag from the title and push again, or have a person review the PR."
@@ -607,9 +639,39 @@ jobs:
           KEPT=$(($(wc -l < "$OUT/comments.jsonl") - 1))
           echo "Kept ${KEPT} trusted comments. Omitted ${OMITTED} other comments."
 
+      # Only the model reads the diff, and GitHub refuses a very large one.
+      # This step reads it first, so the job can state that cause. Only that
+      # refusal lets the person-reviewed label pass the Gate, so each other
+      # error fails the step.
+      - name: Check the diff size
+        id: diff
+        if: env.LOOKUP_ONLY != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ steps.ctx.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Keep stderr only. The diff itself is not needed.
+          if ERR=$(gh pr diff "$PR_NUM" --repo "$REPO" 2>&1 >/dev/null); then
+            exit 0
+          fi
+          case "$ERR" in
+            *"PullRequest.diff too_large"*)
+              echo "too_large=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::GitHub refused the diff of PR #${PR_NUM} as too large. No model review runs."
+              ;;
+            *)
+              # One line with a prefix, so it cannot start a workflow command.
+              echo "gh said: ${ERR//[$'\r\n']/ }"
+              echo "::error::The diff of PR #${PR_NUM} could not be read, and not because it is too large. No review runs. See the line above, then re-run this job."
+              exit 1
+              ;;
+          esac
+
       - name: Run Claude Issue-Level Review
         id: claude-review
-        if: env.LOOKUP_ONLY != 'true'
+        if: env.LOOKUP_ONLY != 'true' && steps.diff.outputs.too_large != 'true'
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -969,6 +1031,7 @@ jobs:
           CLAUDE_OUTCOME: ${{ steps.claude-review.outcome }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
           # STRUCTURED_OUTPUT is model output, and the model reads attacker-
@@ -976,6 +1039,32 @@ jobs:
           # body goes to gh through a file. No part of it runs as shell
           # code.
           BODY_FILE="$RUNNER_TEMP/review-body.md"
+
+          # No model ran for a diff that is too large, so this comes before
+          # the checks of the model output. The comment has no verdict line.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            echo "verdict=none" >> "$GITHUB_OUTPUT"
+            {
+              echo "**Claude Code Review did not run: the PR diff is too large.**"
+              echo ""
+              echo "GitHub refused the diff of this PR as too large. The limit is 20,000 lines or 300 files. No model read this PR, and this run records no verdict."
+              echo ""
+              echo "To pass the merge gate:"
+              echo ""
+              echo "1. A person reviews this PR."
+              echo "2. A user who can write to this repo adds the \`person-reviewed\` label. If the label is on the PR, remove it and add it again. Do this again after each push."
+              echo "3. A person merges the PR by hand. A tool that merges on the verdict does not merge it on its own."
+              if [ "$MATCH_RESULT" = "edited" ] || [ "$MATCH_RESULT" = "stale" ]; then
+                echo ""
+                echo "A review workflow file also differs from the default branch. Read the Gate step in the run log first: its rules come before the label."
+              fi
+              echo ""
+              echo "Run log: ${RUN_URL}"
+            } > "$BODY_FILE"
+            gh pr comment "$PR_NUM" --repo "$REPO" --body-file "$BODY_FILE"
+            echo "::warning::The PR diff is too large. Posted the cause with no verdict."
+            exit 0
+          fi
 
           # Valid means exactly one JSON value with the schema shape. jq -s
           # reads all values, so empty input, null, two objects, or text
@@ -1170,8 +1259,26 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           SENDER: ${{ github.event.sender.login }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
+
+          # person_label returns 0 for a person-reviewed label event from a
+          # user who can write, and 1 for another event. It fails the step
+          # for a sender without write permission or a failed lookup.
+          person_label() {
+            [ "$EVENT_ACTION" = "labeled" ] && [ "$LABEL_NAME" = "person-reviewed" ] \
+              && [[ "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || return 1
+            if ! PERM=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq .permission); then
+              echo "::error::No review ran, and the permission of ${SENDER} could not be read. Cannot check the label."
+              exit 1
+            fi
+            case "$PERM" in
+              admin|maintain|write) return 0 ;;
+            esac
+            echo "::error::${SENDER} has the permission '${PERM}'. Only a user who can write to this repo can confirm a person review with the person-reviewed label."
+            exit 1
+          }
 
           # List each refused tool call, so a blocked tool
           # does not fail silently with no clue why the review is thin. The
@@ -1253,20 +1360,9 @@ jobs:
                 echo "::error::No review ran. This PR changes a review workflow file and also a file that is not a workflow file. No model reads the code of such a PR. Split the PR: one PR for the workflow change, one for the code."
                 exit 1
               fi
-              if [ "$EVENT_ACTION" = "labeled" ] && [ "$LABEL_NAME" = "person-reviewed" ] \
-                && [[ "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
-                if ! PERM=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq .permission); then
-                  echo "::error::No review ran, and the permission of ${SENDER} could not be read. Cannot check the label."
-                  exit 1
-                fi
-                case "$PERM" in
-                  admin|maintain|write)
-                    echo "::warning::No review posted — the action produced no execution file (self-referential guard, ${MATCH_PATH}). ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
-                    exit 0
-                    ;;
-                esac
-                echo "::error::${SENDER} has the permission '${PERM}'. Only a user who can write to this repo can confirm a person review with the person-reviewed label."
-                exit 1
+              if person_label; then
+                echo "::warning::No review posted — the action produced no execution file (self-referential guard, ${MATCH_PATH}). ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
+                exit 0
               fi
               echo "::error::No review ran. ${MATCH_PATH} changed on this branch or its base branch, and the PR changes files that are not workflow files. No model reads this PR. A person must review it. After that review, a user who can write to this repo removes the person-reviewed label and adds it again. A push needs a new label event."
               exit 1
@@ -1276,8 +1372,18 @@ jobs:
               exit 1
               ;;
           esac
+          # GitHub refused the diff, so no model read it. Only a person review,
+          # confirmed with the label, passes.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            if person_label; then
+              echo "::warning::No review posted — the PR diff is too large for GitHub. ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
+              exit 0
+            fi
+            echo "::error::No review ran. GitHub refused the diff of this PR as too large (the limit is 20,000 lines or 300 files), so no model reads it. A person must review it. After that review, a user who can write to this repo adds the person-reviewed label. If the label is on the PR, remove it and add it again. A push needs a new label event."
+            exit 1
+          fi
           if [ -z "$EXECUTION_FILE" ]; then
-            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the log of the Claude review step: ${RUN_URL}"
+            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the failed steps of this job, and the log of the Claude review step if it ran: ${RUN_URL}"
             exit 1
           fi
           echo "::error::No review verdict. Claude ran, but Post review recorded no verdict. See the Post review log. Investigate before merging."
@@ -1289,8 +1395,14 @@ jobs:
   milestone-review:
     if: |
       github.event_name == 'pull_request' &&
-      github.event.pull_request.base.ref == github.event.repository.default_branch &&
       startsWith(github.event.pull_request.head.ref, 'milestone/') &&
+      (
+        github.event.pull_request.base.ref == github.event.repository.default_branch ||
+        (
+          !startsWith(github.event.pull_request.base.ref, 'milestone/') &&
+          !contains(format(',{0},', inputs.extra_base_branches), format(',{0},', github.event.pull_request.base.ref))
+        )
+      ) &&
       (
         github.event.action == 'opened' ||
         github.event.action == 'ready_for_review' ||
@@ -1348,8 +1460,14 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_ACTION: ${{ github.event.action }}
+          # The job if: also lets an unexpected base in, to fail here.
+          BASE_OK: ${{ github.event.pull_request.base.ref == github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          if [ "${BASE_OK:-}" != "true" ]; then
+            echo "::error::No review runs for a milestone PR into this base branch, so the check fails. Change the base to the default branch. Then add the deep-review label. If the label is on the PR, remove it and add it again."
+            exit 1
+          fi
           case "$PR_TITLE" in
             *'[skip-review]'*)
               echo "::error::The PR title has [skip-review]. No review runs for this PR, so the check fails. Remove the tag from the title, then add the deep-review label, or have a person review the PR."
@@ -1611,9 +1729,39 @@ jobs:
           KEPT=$(($(wc -l < "$OUT/comments.jsonl") - 1))
           echo "Kept ${KEPT} trusted comments. Omitted ${OMITTED} other comments."
 
+      # Only the model reads the diff, and GitHub refuses a very large one.
+      # This step reads it first, so the job can state that cause. Only that
+      # refusal lets the person-reviewed label pass the Gate, so each other
+      # error fails the step.
+      - name: Check the diff size
+        id: diff
+        if: env.LOOKUP_ONLY != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Keep stderr only. The diff itself is not needed.
+          if ERR=$(gh pr diff "$PR_NUM" --repo "$REPO" 2>&1 >/dev/null); then
+            exit 0
+          fi
+          case "$ERR" in
+            *"PullRequest.diff too_large"*)
+              echo "too_large=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::GitHub refused the diff of PR #${PR_NUM} as too large. No model review runs."
+              ;;
+            *)
+              # One line with a prefix, so it cannot start a workflow command.
+              echo "gh said: ${ERR//[$'\r\n']/ }"
+              echo "::error::The diff of PR #${PR_NUM} could not be read, and not because it is too large. No review runs. See the line above, then re-run this job."
+              exit 1
+              ;;
+          esac
+
       - name: Run Claude Milestone-Level Review
         id: claude-review
-        if: env.LOOKUP_ONLY != 'true'
+        if: env.LOOKUP_ONLY != 'true' && steps.diff.outputs.too_large != 'true'
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -1992,9 +2140,36 @@ jobs:
           CLAUDE_OUTCOME: ${{ steps.claude-review.outcome }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
           BODY_FILE="$RUNNER_TEMP/review-body.md"
+
+          # No model ran for a diff that is too large, so this comes before
+          # the checks of the model output. The comment has no verdict line.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            echo "verdict=none" >> "$GITHUB_OUTPUT"
+            {
+              echo "**Claude Code Review did not run: the PR diff is too large.**"
+              echo ""
+              echo "GitHub refused the diff of this PR as too large. The limit is 20,000 lines or 300 files. No model read this PR, and this run records no verdict."
+              echo ""
+              echo "To pass the merge gate:"
+              echo ""
+              echo "1. A person reviews this PR."
+              echo "2. A user who can write to this repo adds the \`person-reviewed\` label. If the label is on the PR, remove it and add it again. Do this again after each push."
+              echo "3. A person merges the PR by hand. A tool that merges on the verdict does not merge it on its own."
+              if [ "$MATCH_RESULT" = "edited" ] || [ "$MATCH_RESULT" = "stale" ]; then
+                echo ""
+                echo "A review workflow file also differs from the default branch. Read the Gate step in the run log first: its rules come before the label."
+              fi
+              echo ""
+              echo "Run log: ${RUN_URL}"
+            } > "$BODY_FILE"
+            gh pr comment "$PR_NUM" --repo "$REPO" --body-file "$BODY_FILE"
+            echo "::warning::The PR diff is too large. Posted the cause with no verdict."
+            exit 0
+          fi
 
           VALID_FILTER='length == 1 and (.[0] | type == "object"
             and (.summary_markdown | type) == "string"
@@ -2162,8 +2337,26 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           SENDER: ${{ github.event.sender.login }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
+
+          # person_label returns 0 for a person-reviewed label event from a
+          # user who can write, and 1 for another event. It fails the step
+          # for a sender without write permission or a failed lookup.
+          person_label() {
+            [ "$EVENT_ACTION" = "labeled" ] && [ "$LABEL_NAME" = "person-reviewed" ] \
+              && [[ "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || return 1
+            if ! PERM=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq .permission); then
+              echo "::error::No review ran, and the permission of ${SENDER} could not be read. Cannot check the label."
+              exit 1
+            fi
+            case "$PERM" in
+              admin|maintain|write) return 0 ;;
+            esac
+            echo "::error::${SENDER} has the permission '${PERM}'. Only a user who can write to this repo can confirm a person review with the person-reviewed label."
+            exit 1
+          }
 
           if [ -n "$EXECUTION_FILE" ] && [ -f "$EXECUTION_FILE" ]; then
             jq -r '.[] | select(.type == "result") | .permission_denials[]?
@@ -2233,20 +2426,9 @@ jobs:
                 echo "::warning::No review posted — the action produced no execution file, and ${MATCH_PATH} changed on this branch or its base branch after the split from ${DEFAULT_BRANCH}, so it differs from ${DEFAULT_BRANCH}'s copy (self-referential guard). The PR changes only workflow files. A person must review this PR. The workflow change takes effect after the merge."
                 exit 0
               fi
-              if [ "$EVENT_ACTION" = "labeled" ] && [ "$LABEL_NAME" = "person-reviewed" ] \
-                && [[ "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
-                if ! PERM=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq .permission); then
-                  echo "::error::No review ran, and the permission of ${SENDER} could not be read. Cannot check the label."
-                  exit 1
-                fi
-                case "$PERM" in
-                  admin|maintain|write)
-                    echo "::warning::No review posted — the action produced no execution file (self-referential guard, ${MATCH_PATH}). ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
-                    exit 0
-                    ;;
-                esac
-                echo "::error::${SENDER} has the permission '${PERM}'. Only a user who can write to this repo can confirm a person review with the person-reviewed label."
-                exit 1
+              if person_label; then
+                echo "::warning::No review posted — the action produced no execution file (self-referential guard, ${MATCH_PATH}). ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
+                exit 0
               fi
               echo "::error::No review ran. ${MATCH_PATH} changed on this branch or its base branch, and the PR changes files that are not workflow files. No model reads this PR. A person must review it. After that review, a user who can write to this repo removes the person-reviewed label and adds it again. A push needs a new label event."
               exit 1
@@ -2256,8 +2438,18 @@ jobs:
               exit 1
               ;;
           esac
+          # GitHub refused the diff, so no model read it. Only a person review,
+          # confirmed with the label, passes.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            if person_label; then
+              echo "::warning::No review posted — the PR diff is too large for GitHub. ${SENDER}, who can write to this repo, added the person-reviewed label to confirm a person review of this PR."
+              exit 0
+            fi
+            echo "::error::No review ran. GitHub refused the diff of this PR as too large (the limit is 20,000 lines or 300 files), so no model reads it. A person must review it. After that review, a user who can write to this repo adds the person-reviewed label. If the label is on the PR, remove it and add it again. A push needs a new label event."
+            exit 1
+          fi
           if [ -z "$EXECUTION_FILE" ]; then
-            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the log of the Claude review step: ${RUN_URL}"
+            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the failed steps of this job, and the log of the Claude review step if it ran: ${RUN_URL}"
             exit 1
           fi
           echo "::error::No review verdict. Claude ran, but Post review recorded no verdict. See the Post review log. Investigate before merging."
@@ -2533,8 +2725,38 @@ jobs:
           KEPT=$(($(wc -l < "$OUT/comments.jsonl") - 1))
           echo "Kept ${KEPT} trusted comments. Omitted ${OMITTED} other comments."
 
+      # Only the model reads the diff, and GitHub refuses a very large one.
+      # This step reads it first, so the job can state that cause. Only that
+      # refusal lets the person-reviewed label pass the Gate, so each other
+      # error fails the step.
+      - name: Check the diff size
+        id: diff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ steps.ctx.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Keep stderr only. The diff itself is not needed.
+          if ERR=$(gh pr diff "$PR_NUM" --repo "$REPO" 2>&1 >/dev/null); then
+            exit 0
+          fi
+          case "$ERR" in
+            *"PullRequest.diff too_large"*)
+              echo "too_large=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::GitHub refused the diff of PR #${PR_NUM} as too large. No model review runs."
+              ;;
+            *)
+              # One line with a prefix, so it cannot start a workflow command.
+              echo "gh said: ${ERR//[$'\r\n']/ }"
+              echo "::error::The diff of PR #${PR_NUM} could not be read, and not because it is too large. No review runs. See the line above, then re-run this job."
+              exit 1
+              ;;
+          esac
+
       - name: Run Claude Deep Review
         id: claude-review
+        if: steps.diff.outputs.too_large != 'true'
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -2865,9 +3087,36 @@ jobs:
           CLAUDE_OUTCOME: ${{ steps.claude-review.outcome }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
           BODY_FILE="$RUNNER_TEMP/review-body.md"
+
+          # No model ran for a diff that is too large, so this comes before
+          # the checks of the model output. The comment has no verdict line.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            echo "verdict=none" >> "$GITHUB_OUTPUT"
+            {
+              echo "**Claude Code Review did not run: the PR diff is too large.**"
+              echo ""
+              echo "GitHub refused the diff of this PR as too large. The limit is 20,000 lines or 300 files. No model read this PR, and this run records no verdict."
+              echo ""
+              echo "This comment run cannot confirm a person review. To pass the merge gate:"
+              echo ""
+              echo "1. A person reviews this PR."
+              echo "2. A user who can write to this repo adds the \`person-reviewed\` label. If the label is on the PR, remove it and add it again. Do this again after each push. That label event runs the review job of the PR."
+              echo "3. A person merges the PR by hand. A tool that merges on the verdict does not merge it on its own."
+              if [ "$MATCH_RESULT" = "edited" ] || [ "$MATCH_RESULT" = "stale" ]; then
+                echo ""
+                echo "A review workflow file also differs from the default branch. Read the Gate step in the run log first: its rules come before the label."
+              fi
+              echo ""
+              echo "Run log: ${RUN_URL}"
+            } > "$BODY_FILE"
+            gh pr comment "$PR_NUM" --repo "$REPO" --body-file "$BODY_FILE"
+            echo "::warning::The PR diff is too large. Posted the cause with no verdict."
+            exit 0
+          fi
 
           VALID_FILTER='length == 1 and (.[0] | type == "object"
             and (.summary_markdown | type) == "string"
@@ -3035,6 +3284,7 @@ jobs:
           LABEL_NAME: ${{ github.event.label.name }}
           SENDER: ${{ github.event.sender.login }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TOO_LARGE: ${{ steps.diff.outputs.too_large }}
         run: |
           set -euo pipefail
 
@@ -3133,8 +3383,14 @@ jobs:
               exit 1
               ;;
           esac
+          # GitHub refused the diff, so no model read it. A comment run gets
+          # no label event, so it cannot pass.
+          if [ "${TOO_LARGE:-}" = "true" ]; then
+            echo "::error::No review ran. GitHub refused the diff of this PR as too large (the limit is 20,000 lines or 300 files), so no model reads it. A comment run cannot be confirmed with a label. A person must review the PR, and a user who can write to this repo adds the person-reviewed label to the PR. If the label is on the PR, remove it and add it again. That label event runs the review job of the PR."
+            exit 1
+          fi
           if [ -z "$EXECUTION_FILE" ]; then
-            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the log of the Claude review step: ${RUN_URL}"
+            echo "::error::No review ran. The review action produced no execution file: it did not run, or it stopped before it started Claude. See the failed steps of this job, and the log of the Claude review step if it ran: ${RUN_URL}"
             exit 1
           fi
           echo "::error::No review verdict. Claude ran, but Post review recorded no verdict. See the Post review log. Investigate before merging."

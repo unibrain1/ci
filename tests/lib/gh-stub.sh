@@ -35,6 +35,10 @@
 #   STUB_VISIBILITY     The visibility that `gh repo view` reports. Default
 #                       PRIVATE.
 #   STUB_GH_FAIL_REPO_VIEW=1  Only `gh repo view` exits 1.
+#   STUB_PR_DIFF        File that `gh pr diff` prints, with exit 0.
+#   STUB_PR_DIFF_ERR    Text that `gh pr diff` prints on stderr, with exit 1.
+#                       It wins over STUB_PR_DIFF. With neither set, the call
+#                       fails.
 #   STUB_GH_FAIL_PR_COMMENT=1  Only `gh pr comment` exits 1. It saves no
 #                       body.
 #   STUB_RUNS_DIR       Directory of run fixtures, which gh_stub_run
@@ -270,6 +274,18 @@ case "${positional[0]:-}" in
                     exit 1
                 fi
                 emit_file "$STUB_PR_JSON"
+                exit $?
+                ;;
+            diff)
+                if [ -n "${STUB_PR_DIFF_ERR:-}" ]; then
+                    printf '%s\n' "$STUB_PR_DIFF_ERR" >&2
+                    exit 1
+                fi
+                if [ -z "${STUB_PR_DIFF:-}" ]; then
+                    echo "gh: no diff fixture (stub)" >&2
+                    exit 1
+                fi
+                cat "$STUB_PR_DIFF"
                 exit $?
                 ;;
             comment)

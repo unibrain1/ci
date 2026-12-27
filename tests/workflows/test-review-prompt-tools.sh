@@ -39,8 +39,9 @@ REVIEW="$WORKFLOW_DIR/claude-review.yml"
 #     does not split a phrase.
 #   - The prompt has the old "are available here" text.
 #   - A line in the file with "gh pr diff" is not the bare command
-#     "gh pr diff ${{ <expression> }}". The "Bash runs only" line and the
-#     allowlist lines are not checked.
+#     "gh pr diff ${{ <expression> }}". The "Bash runs only" line, the
+#     allowlist lines, and the exact line of the "Check the diff size" step
+#     are not checked. That step is shell code, not a prompt example.
 #   - The prompt has no bare "gh pr diff" example, so "exactly as this
 #     prompt shows it" points at nothing.
 #   - The prompt names merged-prs.txt with no workspace path.
@@ -87,6 +88,7 @@ check_file() {
         /uses: anthropics\/claude-code-action@/ { c = start }
         /gh pr diff/ && !/allowedTools|Bash\(gh pr diff:\*\)|Bash runs only/ {
             line = $0; sub(/^ +/, "", line)
+            if (line == "if ERR=$(gh pr diff \"$PR_NUM\" --repo \"$REPO\" 2>&1 >/dev/null); then") next
             if (line !~ /^gh pr diff \$\{\{ [a-z_.]+ \}\}$/)
                 print file ":" NR " gh pr diff is not one bare command: " line
             else

@@ -830,6 +830,11 @@ jobs:
             - Do not ask for a test of an edge case that no user, operator, job, or outside service can cause.
             - Do not ask for one test for each public method or field. Ask for a test of each real behavior that has none.
             - When tests copy one another, suggest a merge or a data provider.
+            - Ask for a test only of a real behavior: a business branch, a permission decision, a data write, or a past bug that can occur again.
+            - Do not ask for a test of docs, wording, config, or a deletion.
+            - Do not ask for a test that matches source text.
+            - Do not ask for a test of the language, the framework, or a type.
+            - Keep tests of dev tools thin. Security and deploy safety tests keep their depth.
 
             ## Files you did not read
 
@@ -1924,6 +1929,11 @@ jobs:
             - Do not ask for a test of an edge case that no user, operator, job, or outside service can cause.
             - Do not ask for one test for each public method or field. Ask for a test of each real behavior that has none.
             - When tests copy one another, suggest a merge or a data provider.
+            - Ask for a test only of a real behavior: a business branch, a permission decision, a data write, or a past bug that can occur again.
+            - Do not ask for a test of docs, wording, config, or a deletion.
+            - Do not ask for a test that matches source text.
+            - Do not ask for a test of the language, the framework, or a type.
+            - Keep tests of dev tools thin. Security and deploy safety tests keep their depth.
 
             ## Files you did not read
 
@@ -2904,6 +2914,11 @@ jobs:
             - Do not ask for a test of an edge case that no user, operator, job, or outside service can cause.
             - Do not ask for one test for each public method or field. Ask for a test of each real behavior that has none.
             - When tests copy one another, suggest a merge or a data provider.
+            - Ask for a test only of a real behavior: a business branch, a permission decision, a data write, or a past bug that can occur again.
+            - Do not ask for a test of docs, wording, config, or a deletion.
+            - Do not ask for a test that matches source text.
+            - Do not ask for a test of the language, the framework, or a type.
+            - Keep tests of dev tools thin. Security and deploy safety tests keep their depth.
 
             ## Files you did not read
 

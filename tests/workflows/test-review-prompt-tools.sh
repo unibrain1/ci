@@ -74,6 +74,11 @@ check_file() {
             need("Do not ask for a test of an edge case that no user, operator, job, or outside service can cause.")
             need("Do not ask for one test for each public method or field. Ask for a test of each real behavior that has none.")
             need("When tests copy one another, suggest a merge or a data provider.")
+            need("Ask for a test only of a real behavior: a business branch, a permission decision, a data write, or a past bug that can occur again.")
+            need("Do not ask for a test of docs, wording, config, or a deletion.")
+            need("Do not ask for a test that matches source text.")
+            need("Do not ask for a test of the language, the framework, or a type.")
+            need("Keep tests of dev tools thin. Security and deploy safety tests keep their depth.")
             if (!examples)
                 print file ":" c " Claude step has no bare gh pr diff example"
             if (index(flat, "are available here"))
